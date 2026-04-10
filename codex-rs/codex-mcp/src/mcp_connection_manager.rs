@@ -1562,10 +1562,11 @@ async fn make_rmcp_client(
                     Ok(token) => token,
                     Err(error) => return Err(error.into()),
                 };
-            RmcpClient::new_streamable_http_client(
+            RmcpClient::new_streamable_http_client_with_env_var(
                 server_name,
                 &url,
                 resolved_bearer_token,
+                bearer_token_env_var.clone(),
                 http_headers,
                 env_http_headers,
                 store_mode,
