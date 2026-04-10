@@ -86,11 +86,19 @@ const NON_JSON_RESPONSE_BODY_PREVIEW_BYTES: usize = 8_192;
 #[derive(Clone)]
 struct StreamableHttpResponseClient {
     inner: reqwest::Client,
+    /// When set, the bearer token is re-read from this env var on each request,
+    /// instead of using the static token from the transport config. This ensures
+    /// tokens that are refreshed externally (e.g., by a bot runtime) are picked up.
+    bearer_token_env_var: Option<String>,
 }
 
 impl StreamableHttpResponseClient {
     fn new(inner: reqwest::Client) -> Self {
-        Self { inner }
+        Self { inner, bearer_token_env_var: None }
+    }
+
+    fn with_bearer_token_env_var(inner: reqwest::Client, env_var: String) -> Self {
+        Self { inner, bearer_token_env_var: Some(env_var) }
     }
 
     fn reqwest_error(
@@ -127,7 +135,12 @@ impl StreamableHttpClient for StreamableHttpResponseClient {
             .inner
             .post(uri.as_ref())
             .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
-        if let Some(auth_header) = auth_token {
+        // Prefer dynamically resolved token from env var (refreshed externally)
+        let effective_token = self.bearer_token_env_var
+            .as_ref()
+            .and_then(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))
+            .or(auth_token);
+        if let Some(auth_header) = effective_token {
             request = request.bearer_auth(auth_header);
         }
         if let Some(session_id_value) = session_id.as_ref() {
@@ -225,7 +238,11 @@ impl StreamableHttpClient for StreamableHttpResponseClient {
         auth_token: Option<String>,
     ) -> std::result::Result<(), StreamableHttpError<Self::Error>> {
         let mut request_builder = self.inner.delete(uri.as_ref());
-        if let Some(auth_header) = auth_token {
+        let effective_token = self.bearer_token_env_var
+            .as_ref()
+            .and_then(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))
+            .or(auth_token);
+        if let Some(auth_header) = effective_token {
             request_builder = request_builder.bearer_auth(auth_header);
         }
         let response = request_builder
@@ -262,7 +279,11 @@ impl StreamableHttpClient for StreamableHttpResponseClient {
         if let Some(last_event_id) = last_event_id {
             request_builder = request_builder.header(HEADER_LAST_EVENT_ID, last_event_id);
         }
-        if let Some(auth_header) = auth_token {
+        let effective_token = self.bearer_token_env_var
+            .as_ref()
+            .and_then(|var| std::env::var(var).ok().filter(|v| !v.is_empty()))
+            .or(auth_token);
+        if let Some(auth_header) = effective_token {
             request_builder = request_builder.bearer_auth(auth_header);
         }
 
@@ -398,6 +419,9 @@ enum TransportRecipe {
         server_name: String,
         url: String,
         bearer_token: Option<String>,
+        /// Env var name for dynamic bearer token resolution.
+        /// When set, the token is re-read from this env var on each HTTP request.
+        bearer_token_env_var: Option<String>,
         http_headers: Option<HashMap<String, String>>,
         env_http_headers: Option<HashMap<String, String>>,
         store_mode: OAuthCredentialsStoreMode,
@@ -512,10 +536,25 @@ impl RmcpClient {
         env_http_headers: Option<HashMap<String, String>>,
         store_mode: OAuthCredentialsStoreMode,
     ) -> Result<Self> {
+        Self::new_streamable_http_client_with_env_var(
+            server_name, url, bearer_token, None, http_headers, env_http_headers, store_mode,
+        ).await
+    }
+
+    pub async fn new_streamable_http_client_with_env_var(
+        server_name: &str,
+        url: &str,
+        bearer_token: Option<String>,
+        bearer_token_env_var: Option<String>,
+        http_headers: Option<HashMap<String, String>>,
+        env_http_headers: Option<HashMap<String, String>>,
+        store_mode: OAuthCredentialsStoreMode,
+    ) -> Result<Self> {
         let transport_recipe = TransportRecipe::StreamableHttp {
             server_name: server_name.to_string(),
             url: url.to_string(),
             bearer_token,
+            bearer_token_env_var,
             http_headers,
             env_http_headers,
             store_mode,
@@ -914,6 +953,7 @@ impl RmcpClient {
                 server_name,
                 url,
                 bearer_token,
+                bearer_token_env_var,
                 http_headers,
                 env_http_headers,
                 store_mode,
@@ -985,8 +1025,13 @@ impl RmcpClient {
 
                     let http_client = build_http_client(&default_headers)?;
 
+                    let client = if let Some(env_var) = bearer_token_env_var.clone() {
+                        StreamableHttpResponseClient::with_bearer_token_env_var(http_client, env_var)
+                    } else {
+                        StreamableHttpResponseClient::new(http_client)
+                    };
                     let transport = StreamableHttpClientTransport::with_client(
-                        StreamableHttpResponseClient::new(http_client),
+                        client,
                         http_config,
                     );
                     Ok(PendingTransport::StreamableHttp { transport })
