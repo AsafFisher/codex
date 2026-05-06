@@ -401,9 +401,47 @@ impl ManagedClient {
     }
 }
 
+/// Boxed future that produces the startup outcome for a single attempt.
+type StartupFuture =
+    Shared<BoxFuture<'static, Result<ManagedClient, StartupOutcomeError>>>;
+
+/// Builds a fresh startup future. Called on first connect and again after a
+/// previous attempt failed, so the next caller can retry against current
+/// runtime state (e.g. a freshly-refreshed bearer-token env var).
+type StartupBuilder = Arc<
+    dyn Fn() -> BoxFuture<'static, Result<ManagedClient, StartupOutcomeError>>
+        + Send
+        + Sync,
+>;
+
+/// State machine for the lazy startup of an MCP client.
+///
+/// The original design wrapped the startup future in `Shared<BoxFuture>`, which
+/// permanently cached the *first* outcome — including failures. That meant a
+/// single transient `initialize()` rejection (e.g. a momentarily-bad OAuth
+/// bearer token) poisoned the client for the remainder of the codex thread's
+/// lifetime: every subsequent `client()` call returned the same cached `Err`,
+/// never re-running `initialize()`.
+///
+/// This state machine instead resets to [`Idle`](StartupState::Idle) after a
+/// failed attempt so the next caller rebuilds the future and retries.
+/// Successful outcomes are still cached as [`Ready`](StartupState::Ready)
+/// and shared across all callers without redundant work.
+enum StartupState {
+    /// Not started yet, or the previous attempt failed. The next `client()`
+    /// call will build a fresh future via the stored builder.
+    Idle,
+    /// An attempt is currently running. Concurrent callers wait on the same
+    /// `Shared` future to deduplicate the work.
+    InProgress(StartupFuture),
+    /// Startup succeeded. All callers receive a clone of the managed client.
+    Ready(ManagedClient),
+}
+
 #[derive(Clone)]
 struct AsyncManagedClient {
-    client: Shared<BoxFuture<'static, Result<ManagedClient, StartupOutcomeError>>>,
+    state: Arc<Mutex<StartupState>>,
+    builder: StartupBuilder,
     startup_snapshot: Option<Vec<ToolInfo>>,
     startup_complete: Arc<AtomicBool>,
     tool_plugin_provenance: Arc<ToolPluginProvenance>,
@@ -431,59 +469,139 @@ impl AsyncManagedClient {
         .map(|tools| filter_tools(tools, &tool_filter));
         let startup_tool_filter = tool_filter;
         let startup_complete = Arc::new(AtomicBool::new(false));
-        let startup_complete_for_fut = Arc::clone(&startup_complete);
-        let fut = async move {
-            let outcome = async {
-                if let Err(error) = validate_mcp_server_name(&server_name) {
-                    return Err(error.into());
-                }
 
-                let client =
-                    Arc::new(make_rmcp_client(&server_name, config.transport, store_mode).await?);
-                match start_server_task(
-                    server_name,
-                    client,
-                    StartServerTaskParams {
-                        startup_timeout: config
-                            .startup_timeout_sec
-                            .or(Some(DEFAULT_STARTUP_TIMEOUT)),
-                        tool_timeout: config.tool_timeout_sec.unwrap_or(DEFAULT_TOOL_TIMEOUT),
-                        tool_filter: startup_tool_filter,
-                        tx_event,
-                        elicitation_requests,
-                        codex_apps_tools_cache_context,
-                    },
-                )
-                .or_cancel(&cancel_token)
-                .await
-                {
-                    Ok(result) => result,
-                    Err(CancelErr::Cancelled) => Err(StartupOutcomeError::Cancelled),
-                }
-            }
-            .await;
+        // The builder owns clones of every startup input. Each invocation
+        // re-clones into the produced future so prior attempts (which may have
+        // moved the inputs into already-finished futures) don't prevent retry.
+        let builder: StartupBuilder = {
+            let server_name = server_name.clone();
+            let config = config.clone();
+            let cancel_token = cancel_token.clone();
+            let tx_event = tx_event.clone();
+            let elicitation_requests = elicitation_requests.clone();
+            let codex_apps_tools_cache_context = codex_apps_tools_cache_context.clone();
+            let startup_complete_for_fut = Arc::clone(&startup_complete);
+            let startup_tool_filter = startup_tool_filter.clone();
+            Arc::new(move || {
+                let server_name = server_name.clone();
+                let config = config.clone();
+                let cancel_token = cancel_token.clone();
+                let tx_event = tx_event.clone();
+                let elicitation_requests = elicitation_requests.clone();
+                let codex_apps_tools_cache_context = codex_apps_tools_cache_context.clone();
+                let startup_complete_for_fut = Arc::clone(&startup_complete_for_fut);
+                let startup_tool_filter = startup_tool_filter.clone();
+                async move {
+                    let outcome = async {
+                        if let Err(error) = validate_mcp_server_name(&server_name) {
+                            return Err(error.into());
+                        }
 
-            startup_complete_for_fut.store(true, Ordering::Release);
-            outcome
+                        let client = Arc::new(
+                            make_rmcp_client(
+                                &server_name,
+                                config.transport.clone(),
+                                store_mode,
+                            )
+                            .await?,
+                        );
+                        match start_server_task(
+                            server_name,
+                            client,
+                            StartServerTaskParams {
+                                startup_timeout: config
+                                    .startup_timeout_sec
+                                    .or(Some(DEFAULT_STARTUP_TIMEOUT)),
+                                tool_timeout: config
+                                    .tool_timeout_sec
+                                    .unwrap_or(DEFAULT_TOOL_TIMEOUT),
+                                tool_filter: startup_tool_filter,
+                                tx_event,
+                                elicitation_requests,
+                                codex_apps_tools_cache_context,
+                            },
+                        )
+                        .or_cancel(&cancel_token)
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(CancelErr::Cancelled) => Err(StartupOutcomeError::Cancelled),
+                        }
+                    }
+                    .await;
+
+                    startup_complete_for_fut.store(true, Ordering::Release);
+                    outcome
+                }
+                .boxed()
+            })
         };
-        let client = fut.boxed().shared();
+
+        let this = Self {
+            state: Arc::new(Mutex::new(StartupState::Idle)),
+            builder,
+            startup_snapshot: startup_snapshot.clone(),
+            startup_complete,
+            tool_plugin_provenance,
+        };
+
+        // Eagerly drive startup when we already have a tools snapshot to serve
+        // — matches the previous behavior where the `Shared<BoxFuture>` was
+        // driven from a background task so the first `listed_tools()` call
+        // wouldn't have to wait on the network.
         if startup_snapshot.is_some() {
-            let startup_task = client.clone();
+            let warm = this.clone();
             tokio::spawn(async move {
-                let _ = startup_task.await;
+                let _ = warm.client().await;
             });
         }
 
-        Self {
-            client,
-            startup_snapshot,
-            startup_complete,
-            tool_plugin_provenance,
-        }
+        this
     }
 
     async fn client(&self) -> Result<ManagedClient, StartupOutcomeError> {
-        self.client.clone().await
+        // Phase 1: pick what to await — adopt an in-flight attempt (so multiple
+        // concurrent callers share progress) or kick off a fresh one because
+        // the previous attempt failed and we reset to `Idle`.
+        let pending: StartupFuture = {
+            let mut guard = self.state.lock().await;
+            match &*guard {
+                StartupState::Ready(client) => return Ok(client.clone()),
+                StartupState::InProgress(fut) => fut.clone(),
+                StartupState::Idle => {
+                    let fut = (self.builder)().shared();
+                    *guard = StartupState::InProgress(fut.clone());
+                    fut
+                }
+            }
+        };
+
+        // Phase 2: drive (or just observe) the chosen attempt without holding
+        // the state lock so other callers don't block.
+        let outcome = pending.await;
+
+        // Phase 3: settle. A concurrent caller may already have transitioned
+        // the state — in that case prefer their result over ours.
+        let mut guard = self.state.lock().await;
+        match (&*guard, &outcome) {
+            (StartupState::Ready(client), _) => Ok(client.clone()),
+            (StartupState::InProgress(_), Ok(client)) => {
+                *guard = StartupState::Ready(client.clone());
+                Ok(client.clone())
+            }
+            (StartupState::InProgress(_), Err(_)) => {
+                // Reset so the next caller retries with a fresh future against
+                // current runtime state (e.g. a freshly-injected env-var
+                // token). This is the whole point of the rewrite.
+                *guard = StartupState::Idle;
+                outcome
+            }
+            (StartupState::Idle, _) => {
+                // Concurrent caller already observed an error and reset; just
+                // return whatever this attempt produced.
+                outcome
+            }
+        }
     }
 
     fn startup_snapshot_while_initializing(&self) -> Option<Vec<ToolInfo>> {
@@ -556,6 +674,41 @@ impl AsyncManagedClient {
     async fn notify_sandbox_state_change(&self, sandbox_state: &SandboxState) -> Result<()> {
         let managed = self.client().await?;
         managed.notify_sandbox_state_change(sandbox_state).await
+    }
+}
+
+#[cfg(test)]
+impl AsyncManagedClient {
+    /// Test-only constructor that lets a unit test seed a specific
+    /// [`StartupState`] and supply a custom builder closure. Used to drive
+    /// startup-cache and retry-on-failure scenarios deterministically without
+    /// spinning up a real MCP transport.
+    fn for_test(
+        state: StartupState,
+        builder: StartupBuilder,
+        startup_snapshot: Option<Vec<ToolInfo>>,
+        startup_complete: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            builder,
+            startup_snapshot,
+            startup_complete,
+            tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
+        }
+    }
+
+    /// Builder that always panics — used by tests that pre-seed a terminal
+    /// [`StartupState`] (`Ready` / `InProgress` of a never-resolving future)
+    /// and never expect the builder to be invoked.
+    #[allow(dead_code)]
+    fn unreachable_builder() -> StartupBuilder {
+        Arc::new(|| {
+            async {
+                unreachable!("test builder should not be invoked");
+            }
+            .boxed()
+        })
     }
 }
 

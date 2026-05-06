@@ -398,25 +398,33 @@ fn startup_cached_codex_apps_tools_loads_from_disk_cache() {
     assert_eq!(startup_tools[0].tool_name, "calendar_search");
 }
 
+/// Build an `InProgress(pending)` startup state — used by tests that want to
+/// observe the "client startup hasn't finished yet" behavior. The future never
+/// resolves, so callers will either block on `client()` or fall back to the
+/// cached startup snapshot when one is set.
+fn pending_in_progress_state() -> StartupState {
+    let pending = futures::future::pending::<Result<ManagedClient, StartupOutcomeError>>()
+        .boxed()
+        .shared();
+    StartupState::InProgress(pending)
+}
+
 #[tokio::test]
 async fn list_all_tools_uses_startup_snapshot_while_client_is_pending() {
     let startup_tools = vec![create_test_tool(
         CODEX_APPS_MCP_SERVER_NAME,
         "calendar_create_event",
     )];
-    let pending_client = futures::future::pending::<Result<ManagedClient, StartupOutcomeError>>()
-        .boxed()
-        .shared();
     let approval_policy = Constrained::allow_any(AskForApproval::OnFailure);
     let mut manager = McpConnectionManager::new_uninitialized(&approval_policy);
     manager.clients.insert(
         CODEX_APPS_MCP_SERVER_NAME.to_string(),
-        AsyncManagedClient {
-            client: pending_client,
-            startup_snapshot: Some(startup_tools),
-            startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
-        },
+        AsyncManagedClient::for_test(
+            pending_in_progress_state(),
+            AsyncManagedClient::unreachable_builder(),
+            Some(startup_tools),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ),
     );
 
     let tools = manager.list_all_tools().await;
@@ -429,19 +437,16 @@ async fn list_all_tools_uses_startup_snapshot_while_client_is_pending() {
 
 #[tokio::test]
 async fn list_all_tools_blocks_while_client_is_pending_without_startup_snapshot() {
-    let pending_client = futures::future::pending::<Result<ManagedClient, StartupOutcomeError>>()
-        .boxed()
-        .shared();
     let approval_policy = Constrained::allow_any(AskForApproval::OnFailure);
     let mut manager = McpConnectionManager::new_uninitialized(&approval_policy);
     manager.clients.insert(
         CODEX_APPS_MCP_SERVER_NAME.to_string(),
-        AsyncManagedClient {
-            client: pending_client,
-            startup_snapshot: None,
-            startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
-        },
+        AsyncManagedClient::for_test(
+            pending_in_progress_state(),
+            AsyncManagedClient::unreachable_builder(),
+            None,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ),
     );
 
     let timeout_result =
@@ -451,19 +456,16 @@ async fn list_all_tools_blocks_while_client_is_pending_without_startup_snapshot(
 
 #[tokio::test]
 async fn list_all_tools_does_not_block_when_startup_snapshot_cache_hit_is_empty() {
-    let pending_client = futures::future::pending::<Result<ManagedClient, StartupOutcomeError>>()
-        .boxed()
-        .shared();
     let approval_policy = Constrained::allow_any(AskForApproval::OnFailure);
     let mut manager = McpConnectionManager::new_uninitialized(&approval_policy);
     manager.clients.insert(
         CODEX_APPS_MCP_SERVER_NAME.to_string(),
-        AsyncManagedClient {
-            client: pending_client,
-            startup_snapshot: Some(Vec::new()),
-            startup_complete: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
-        },
+        AsyncManagedClient::for_test(
+            pending_in_progress_state(),
+            AsyncManagedClient::unreachable_builder(),
+            Some(Vec::new()),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        ),
     );
 
     let timeout_result =
@@ -478,24 +480,25 @@ async fn list_all_tools_uses_startup_snapshot_when_client_startup_fails() {
         CODEX_APPS_MCP_SERVER_NAME,
         "calendar_create_event",
     )];
-    let failed_client = futures::future::ready::<Result<ManagedClient, StartupOutcomeError>>(Err(
-        StartupOutcomeError::Failed {
-            error: "startup failed".to_string(),
-        },
-    ))
-    .boxed()
-    .shared();
     let approval_policy = Constrained::allow_any(AskForApproval::OnFailure);
     let mut manager = McpConnectionManager::new_uninitialized(&approval_policy);
     let startup_complete = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let always_fail_builder: StartupBuilder = Arc::new(|| {
+        async {
+            Err(StartupOutcomeError::Failed {
+                error: "startup failed".to_string(),
+            })
+        }
+        .boxed()
+    });
     manager.clients.insert(
         CODEX_APPS_MCP_SERVER_NAME.to_string(),
-        AsyncManagedClient {
-            client: failed_client,
-            startup_snapshot: Some(startup_tools),
+        AsyncManagedClient::for_test(
+            StartupState::Idle,
+            always_fail_builder,
+            Some(startup_tools),
             startup_complete,
-            tool_plugin_provenance: Arc::new(ToolPluginProvenance::default()),
-        },
+        ),
     );
 
     let tools = manager.list_all_tools().await;
@@ -504,6 +507,65 @@ async fn list_all_tools_uses_startup_snapshot_when_client_startup_fails() {
         .expect("tool from startup cache");
     assert_eq!(tool.server_name, CODEX_APPS_MCP_SERVER_NAME);
     assert_eq!(tool.tool_name, "calendar_create_event");
+}
+
+/// Regression test for the `Shared<BoxFuture>` poison bug: a single failed
+/// `initialize()` used to be cached forever, so every subsequent caller would
+/// see the same `Err` even after the underlying problem (e.g. a stale OAuth
+/// bearer-token env var) had been corrected.
+///
+/// The state machine resets to `Idle` after a failure, so the *next* caller
+/// rebuilds the future via the `StartupBuilder` and observes whatever the
+/// builder returns now.
+#[tokio::test]
+async fn async_managed_client_retries_after_startup_failure() {
+    use std::sync::atomic::AtomicUsize;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_for_builder = Arc::clone(&attempts);
+    let builder: StartupBuilder = Arc::new(move || {
+        let attempts = Arc::clone(&attempts_for_builder);
+        async move {
+            let n = attempts.fetch_add(1, Ordering::AcqRel);
+            Err(StartupOutcomeError::Failed {
+                error: format!("attempt {n} failed"),
+            })
+        }
+        .boxed()
+    });
+
+    let client = AsyncManagedClient::for_test(
+        StartupState::Idle,
+        builder,
+        None,
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    );
+
+    let first = client.client().await;
+    assert!(matches!(first, Err(StartupOutcomeError::Failed { .. })));
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        1,
+        "builder should have been invoked exactly once on the first call",
+    );
+
+    // Proves the failure was NOT cached: the builder runs *again* — this is
+    // the regression-guarding assertion.
+    let second = client.client().await;
+    assert!(matches!(second, Err(StartupOutcomeError::Failed { .. })));
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        2,
+        "after a failed attempt the next client() call must re-invoke the \
+         builder rather than serving a cached Err — this is the bug fix",
+    );
+
+    let _third = client.client().await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        3,
+        "every subsequent failure must trigger a fresh builder invocation",
+    );
 }
 
 #[test]
