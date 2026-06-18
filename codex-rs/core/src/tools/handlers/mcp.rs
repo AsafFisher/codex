@@ -16,8 +16,6 @@ use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::ToolTelemetryTags;
 use codex_mcp::ToolInfo;
-use codex_tools::ResponsesApiNamespace;
-use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSearchSourceInfo;
@@ -229,29 +227,12 @@ impl CoreToolRuntime for McpHandler {
 }
 
 fn create_tool_spec(tool_info: &ToolInfo) -> Result<ToolSpec, serde_json::Error> {
+    // AIWars fork: emit a FLAT `function` tool (no `namespace` wrapper) so MCP tools work
+    // over non-OpenAI backends (Bedrock/Anthropic). Pairs with `canonical_tool_name` -> plain.
+    // The tool keeps its own description from the MCP definition.
     let tool_name = tool_info.canonical_tool_name();
     let tool = mcp_tool_to_responses_api_tool(&tool_name, &tool_info.tool)?;
-    let description = tool_info
-        .namespace_description
-        .as_deref()
-        .map(str::trim)
-        .filter(|description| !description.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            tool_info
-                .connector_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|connector_name| !connector_name.is_empty())
-                .map(|connector_name| format!("Tools for working with {connector_name}."))
-        })
-        .unwrap_or_default();
-
-    Ok(ToolSpec::Namespace(ResponsesApiNamespace {
-        name: tool_info.callable_namespace.clone(),
-        description,
-        tools: vec![ResponsesApiNamespaceTool::Function(tool)],
-    }))
+    Ok(ToolSpec::Function(tool))
 }
 
 fn mcp_hook_tool_input(raw_arguments: &str) -> Value {

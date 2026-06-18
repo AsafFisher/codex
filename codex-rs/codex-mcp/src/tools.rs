@@ -57,7 +57,13 @@ pub struct ToolInfo {
 
 impl ToolInfo {
     pub fn canonical_tool_name(&self) -> ToolName {
-        ToolName::namespaced(self.callable_namespace.clone(), self.callable_name.clone())
+        // AIWars fork: emit MCP tools as FLAT, plain-named function tools (no Responses-API
+        // `namespace` grouping). Non-OpenAI backends (Bedrock/Anthropic via our gateway) have
+        // no `namespace` tool type; flat function tools are the universal lowest-common
+        // denominator and round-trip cleanly (the model calls e.g. `get_state`, codex matches
+        // it in the registry, and handle_call dispatches by the real server+tool name).
+        // `callable_name` is already collision-deduped across servers.
+        ToolName::plain(self.callable_name.clone())
     }
 }
 
